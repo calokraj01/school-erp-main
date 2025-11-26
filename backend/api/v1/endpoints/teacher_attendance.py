@@ -1,0 +1,214 @@
+from typing import List, Any, Optional
+from fastapi import APIRouter, Depends, HTTPException, Body, Query, status
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.future import select
+from sqlalchemy import update, delete, func
+from datetime import date as PyDate, datetime, timedelta
+
+from db.database import get_db
+from models.models import Teacher, TeacherAttendance # Assuming these models exist
+from schemas.teacher_attendance import ( # Assuming these schemas exist or you'll create them
+    TeacherAttendanceRecord, 
+    TeacherAttendanceRead,
+    TeacherWithAttendance, # From a previous version
+    TeacherAttendanceUpdateRequest
+)
+from schemas.auth import TokenData
+from api.v1.endpoints.auth import get_current_user # For protecting endpoints
+
+import logging
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO)
+
+
+router = APIRouter()
+
+# --- Schemas (Example - define these in schemas/teacher_attendance.py) ---
+# from pydantic import BaseModel, Field
+# from datetime import date, datetime
+
+# class TeacherAttendanceRecord(BaseModel):
+#     teacherid: str
+#     attendance: str # e.g., "present", "absent", "late", "half-day"
+
+# class TeacherAttendanceRead(TeacherAttendanceRecord):
+#     id: int
+#     attendance_date: date
+#     name: Optional[str] = None
+#     subject: Optional[str] = None
+#     created_timestamp: datetime
+
+#     class Config:
+#         from_attributes = True
+
+# class TeacherWithAttendance(BaseModel):
+#     teacherid: str
+#     name: str
+#     subject: Optional[str] = None
+#     attendance: str # present, absent, late etc.
+
+#     class Config:
+#         from_attributes = True
+
+# class TeacherAttendanceUpdateRequest(BaseModel):
+#     attendance: str
+# --- End Schemas Example ---
+
+
+@router.post("/{target_date}", summary="Mark or Update Teacher Attendance for a Specific Date", response_model=List[TeacherAttendanceRead])
+async def mark_or_update_teacher_attendance(
+    target_date: PyDate,
+    attendance_data: List[TeacherAttendanceRecord], # List of teachers and their attendance status
+    db: AsyncSession = Depends(get_db),
+    current_user: TokenData = Depends(get_current_user) # Ensure only authorized users can do this
+):
+    """
+    Marks or updates attendance for multiple teachers on a given date.
+    If a record exists for a teacher on that date, it's updated. Otherwise, a new record is created.
+    """
+    logger.info(f"User {current_user.username} attempting to mark/update teacher attendance for date: {target_date}")
+    if current_user.role not in ["management", "director", "admin"]: # Adjust roles as needed
+        logger.warning(f"Unauthorized attempt to mark teacher attendance by user {current_user.username} with role {current_user.role}")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to mark teacher attendance")
+
+    if not attendance_data:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No attendance data provided")
+
+    created_or_updated_records = []
+
+    async with db.begin(): # Start a transaction
+        for record in attendance_data:
+            # Fetch teacher details to get name and subject
+            teacher_info = await db.get(Teacher, record.teacherid)
+            if not teacher_info:
+                logger.warning(f"Teacher with ID {record.teacherid} not found. Skipping attendance record.")
+                # Optionally, raise an error or collect skipped records
+                continue 
+
+            # Try to find existing record
+            stmt_select = select(TeacherAttendance).where(
+                TeacherAttendance.teacherid == record.teacherid,
+                TeacherAttendance.attendance_date == target_date
+            )
+            result_select = await db.execute(stmt_select)
+            existing_attendance = result_select.scalar_one_or_none()
+
+            if existing_attendance:
+                # Update existing record
+                existing_attendance.attendance = record.attendance
+                existing_attendance.name = teacher_info.name # Ensure name/subject are up-to-date
+                existing_attendance.subject = teacher_info.subject
+                existing_attendance.created_timestamp = datetime.utcnow() # Update timestamp
+                db.add(existing_attendance)
+                created_or_updated_records.append(TeacherAttendanceRead.from_orm(existing_attendance))
+            else:
+                # Create new record
+                new_attendance = TeacherAttendance(
+                    teacherid=record.teacherid,
+                    name=teacher_info.name,
+                    subject=teacher_info.subject,
+                    attendance_date=target_date,
+                    attendance=record.attendance,
+                    created_timestamp=datetime.utcnow()
+                )
+                db.add(new_attendance)
+                # We need to await the commit or refresh to get the ID if it's auto-generated by DB
+                # For now, let's assume we can construct TeacherAttendanceRead without the DB ID immediately
+                # or we can flush and then construct.
+                # A simpler approach for response is to re-fetch after commit, or build from input.
+                # Let's build from input and knowns for now, assuming ID is not critical in immediate response.
+                # A proper way would be to flush, then from_orm.
+                await db.flush() # Flush to get potential DB-generated values like ID
+                await db.refresh(new_attendance)
+                created_or_updated_records.append(TeacherAttendanceRead.from_orm(new_attendance))
+        
+        # Removed await db.commit() here as it's handled by async with db.begin()
+    
+    logger.info(f"Successfully marked/updated attendance for {len(created_or_updated_records)} teachers for date: {target_date}")
+    return created_or_updated_records
+
+
+@router.get("/{target_date}", summary="Get Teacher Attendance for a Specific Date", response_model=List[TeacherWithAttendance])
+async def get_teachers_attendance_for_date(
+    target_date: PyDate,
+    db: AsyncSession = Depends(get_db),
+    current_user: TokenData = Depends(get_current_user) # Protect endpoint
+):
+    """
+    Retrieves attendance status for all teachers on a given date.
+    If a teacher has no record for that date, they might be marked as 'unknown' or 'absent' by default.
+    """
+    logger.info(f"User {current_user.username} fetching teacher attendance for date: {target_date}")
+    # This endpoint was previously in the project, let's ensure it's robust.
+
+    # Fetch all teachers
+    teacher_query = select(Teacher.teacherid, Teacher.name, Teacher.subject)
+    teachers_result = await db.execute(teacher_query)
+    all_teachers = teachers_result.all() # Returns list of Row objects
+
+    # Fetch attendance records for the given date
+    attendance_query = select(TeacherAttendance.teacherid, TeacherAttendance.attendance).where(TeacherAttendance.attendance_date == target_date)
+    attendance_result = await db.execute(attendance_query)
+    # Create a dictionary for quick lookup: {teacherid: attendance_status}
+    attendance_map = {att.teacherid: att.attendance for att in attendance_result.all()}
+
+    response_data = []
+    for teacher_row in all_teachers:
+        teacher_id = teacher_row.teacherid
+        teacher_name = teacher_row.name
+        teacher_subject = teacher_row.subject
+        
+        response_data.append(
+            TeacherWithAttendance(
+                teacherid=teacher_id,
+                name=teacher_name,
+                subject=teacher_subject,
+                attendance=attendance_map.get(teacher_id, "absent") # Default to 'absent' if no record
+            )
+        )
+    
+    if not response_data and not all_teachers:
+        logger.info(f"No teachers found in the system to report attendance for {target_date}.")
+    elif not response_data and all_teachers:
+        logger.info(f"No attendance records found for {target_date}, but teachers exist. Defaulting to 'absent'.")
+
+    return response_data
+
+
+@router.get("/teacher/{teacher_id}/report", summary="Get Attendance Report for a Specific Teacher", response_model=List[TeacherAttendanceRead])
+async def get_teacher_attendance_report(
+    teacher_id: str,
+    start_date: Optional[PyDate] = Query(None, description="Start date for the report (YYYY-MM-DD)"),
+    end_date: Optional[PyDate] = Query(None, description="End date for the report (YYYY-MM-DD)"),
+    db: AsyncSession = Depends(get_db),
+    current_user: TokenData = Depends(get_current_user)
+):
+    """
+    Retrieves attendance records for a specific teacher within a date range.
+    """
+    logger.info(f"User {current_user.username} fetching attendance report for teacher ID: {teacher_id} from {start_date} to {end_date}")
+
+    # Authorization: Allow management or the teacher themselves to view their report
+    if current_user.role not in ["management", "director", "admin"] and current_user.user_id != teacher_id:
+        logger.warning(f"Unauthorized attempt to access teacher attendance report by {current_user.username} for teacher {teacher_id}")
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized to view this attendance report")
+
+    query = select(TeacherAttendance).where(TeacherAttendance.teacherid == teacher_id)
+    if start_date:
+        query = query.where(TeacherAttendance.attendance_date >= start_date)
+    if end_date:
+        query = query.where(TeacherAttendance.attendance_date <= end_date)
+    
+    query = query.order_by(TeacherAttendance.attendance_date.desc())
+    
+    result = await db.execute(query)
+    attendance_records = result.scalars().all()
+    
+    if not attendance_records:
+        logger.info(f"No attendance records found for teacher {teacher_id} in the given date range.")
+        # Return empty list, not an error, if no records found
+    
+    return [TeacherAttendanceRead.from_orm(rec) for rec in attendance_records]
+
+# You might need other endpoints, e.g., to update a single teacher's attendance for a day,
+# or to get aggregate attendance stats.

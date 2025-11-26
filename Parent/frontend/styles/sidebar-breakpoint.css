@@ -1,0 +1,29 @@
+@media (min-width: 1000px) {
+  .lg\:flex {
+    display: flex !important;
+  }
+  .lg\:block {
+    display: block !important;
+  }
+  .lg\:hidden {
+    display: none !important;
+  }
+}
+@media (max-width: 999px) {
+  .lg\:flex {
+    display: none !important;
+  }
+  .lg\:block {
+    display: none !important;
+  }
+  .lg\:hidden {
+    display: block !important;
+  }
+}
+
+/* Ensure hamburger icon is always visible below 1000px, even if other breakpoints interfere */
+@media (max-width: 999px) {
+  .lg\:hidden {
+    display: block !important;
+  }
+}
